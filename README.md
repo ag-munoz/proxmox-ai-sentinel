@@ -1,4 +1,13 @@
-# proxmox-ai-sentinel
+# 🛡️ proxmox-ai-sentinel
+
+[![Python](https://img.shields.io/badge/Python-3.12+-3776AB?style=flat&logo=python&logoColor=white)]()
+[![Proxmox](https://img.shields.io/badge/Proxmox_VE-E57000?style=flat&logo=proxmox&logoColor=white)]()
+[![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF_AVX2-181717?style=flat&logo=cplusplus&logoColor=white)]()
+[![SQLite](https://img.shields.io/badge/SQLite-vec_+_FTS5-003B57?style=flat&logo=sqlite&logoColor=white)]()
+[![ONNX](https://img.shields.io/badge/ONNX_Runtime-FastEmbed-005CED?style=flat&logo=onnx&logoColor=white)]()
+[![Telegram](https://img.shields.io/badge/Telegram_Bot-26A5E4?style=flat&logo=telegram&logoColor=white)]()
+[![Tests](https://img.shields.io/badge/Tests-26_Passed-2EA44F?style=flat&logo=pytest&logoColor=white)]()
+[![Status](https://img.shields.io/badge/Status-Active-success.svg)]()
 
 Agente AIOps **100 % self-hosted** en Python para monitorizar, correlacionar y diagnosticar contenedores LXC en **Proxmox VE**, diseñado específicamente para ejecutarse dentro de un homelab con recursos limitados (8 GB de RAM compartidos en todo el nodo) sin mantener modelos de IA residentes en memoria.
 
@@ -6,7 +15,7 @@ Agente AIOps **100 % self-hosted** en Python para monitorizar, correlacionar y d
 
 ---
 
-## Arquitectura
+## 📐 Arquitectura
 
 El agente separa la **vigilancia determinista** (telemetría REST + métricas RRD + filtrado estructural de logs) de la **inferencia generativa** (`llama.cpp` lanzado como subproceso bajo demanda con gramática GBNF):
 
@@ -56,16 +65,16 @@ El agente separa la **vigilancia determinista** (telemetría REST + métricas RR
                      └───────────────────────────────────────┘
 ```
 
-### Restricciones de hardware y diseño
+### ⚙️ Restricciones de hardware y diseño
 
-* **Nodo objetivo:** HP ProDesk G4 SFF (CPU Intel 8.ª gen con AVX2, 8 GB de RAM compartidos entre todos los servicios).
-* **Contenedor dedicado (`ia-lxc`):** 2.5–3 GB de RAM + 1 GB de swap. En reposo el proceso Python consume ~40 MB; al diagnosticar carga el modelo ONNX de embeddings, lo descarga de RAM antes de invocar `llama-cli` y devuelve toda la memoria al sistema operativo en cuanto termina la inferencia.
-* **Principio de mínimo privilegio:** Token API de Proxmox con rol `PVEAuditor` (solo lectura) y extracción de `journalctl` por SSH sin permisos de escritura.
-* **Sin dependencias pesadas:** Sin PyTorch, sin LangChain y sin servidores LLM permanentes en segundo plano.
+- **Nodo objetivo:** HP ProDesk G4 SFF (CPU Intel 8.ª gen con AVX2, 8 GB de RAM compartidos entre todos los servicios).
+- **Contenedor dedicado (`ia-lxc`):** 2.5–3 GB de RAM + 1 GB de swap. En reposo el proceso Python consume ~40 MB; al diagnosticar carga el modelo ONNX de embeddings, lo descarga de RAM antes de invocar `llama-cli` y devuelve toda la memoria al sistema operativo en cuanto termina la inferencia.
+- **Principio de mínimo privilegio:** Token API de Proxmox con rol `PVEAuditor` (solo lectura) y extracción de `journalctl` por SSH sin permisos de escritura.
+- **Sin dependencias pesadas:** Sin PyTorch, sin LangChain y sin servidores LLM permanentes en segundo plano.
 
 ---
 
-## Topología del homelab soportada
+## 🗺️ Topología del homelab soportada
 
 El enrutador determinista (`Settings.resolve_vmid`) traduce nombres de servicios o CTIDs a su contenedor correspondiente antes de consultar Proxmox o el índice IaC:
 
@@ -81,7 +90,7 @@ El enrutador determinista (`Settings.resolve_vmid`) traduce nombres de servicios
 
 ---
 
-## Estructura del proyecto
+## 📁 Estructura del proyecto
 
 ```text
 proxmox-ai-sentinel/
@@ -112,16 +121,16 @@ proxmox-ai-sentinel/
 
 ---
 
-## Stack técnico
+## 🛠️ Stack técnico
 
-* **Core y validación:** Python 3.12+, `pydantic` v2, `pydantic-settings`, `httpx` (HTTP/2 asíncrono).
-* **RAG híbrido local:** `sqlite-vec` (búsqueda vectorial) + SQLite `FTS5` (búsqueda léxica BM25) fusionados con *Reciprocal Rank Fusion* (RRF) + `fastembed` (`BAAI/bge-small-en-v1.5` sobre ONNX Runtime).
-* **Inferencia local:** `llama.cpp` (`llama-cli` compilado con `-DGGML_AVX2=ON`) ejecutando modelos cuantizados `Q4_K_M` (`Qwen2.5-Coder-3B-Instruct` o `Gemma-2-2B-it`) con salida restringida mediante gramática **GBNF**.
-* **Interfaz y automatización:** Telegram Bot API (`httpx` long-polling sin librerías extra) + `systemd` (`timer` + `service`).
+- **Core y validación:** Python 3.12+, `pydantic` v2, `pydantic-settings`, `httpx` (HTTP/2 asíncrono).
+- **RAG híbrido local:** `sqlite-vec` (búsqueda vectorial) + SQLite `FTS5` (búsqueda léxica BM25) fusionados con *Reciprocal Rank Fusion* (RRF) + `fastembed` (`BAAI/bge-small-en-v1.5` sobre ONNX Runtime).
+- **Inferencia local:** `llama.cpp` (`llama-cli` compilado con `-DGGML_AVX2=ON`) ejecutando modelos cuantizados `Q4_K_M` (`Qwen2.5-Coder-3B-Instruct` o `Gemma-2-2B-it`) con salida restringida mediante gramática **GBNF**.
+- **Interfaz y automatización:** Telegram Bot API (`httpx` long-polling sin librerías extra) + `systemd` (`timer` + `service`).
 
 ---
 
-## Instalación y despliegue en LXC
+## 🚀 Instalación y despliegue en LXC
 
 ### 1. Requisitos previos en `ia-lxc`
 
@@ -198,9 +207,9 @@ STATE_DB_PATH=/home/sentinel/proxmox-ai-sentinel/data/sentinel_state.sqlite3
 
 ---
 
-## Uso
+## 🤖 Uso
 
-### Comandos CLI
+### 💻 Comandos CLI
 
 ```bash
 # Indexar de forma incremental los ficheros .tf y .yml/.yaml del repositorio homelab
@@ -217,13 +226,13 @@ STATE_DB_PATH=/home/sentinel/proxmox-ai-sentinel/data/sentinel_state.sqlite3
 .venv/bin/python -m sentinel.main --bot
 ```
 
-### Comandos disponibles en Telegram
+### 💬 Comandos disponibles en Telegram
 
-* `/estado`: Consulta en paralelo la API de Proxmox y muestra CPU, RAM, Swap, Disco y alertas activas de todos los LXC en menos de 1 segundo (sin despertar al LLM).
-* `/diagnostico <servicio|vmid>`: Recolecta telemetría, últimos errores deduplicados de `journalctl` y fragmentos relevantes de Terraform/Ansible, lanza `llama-cli` y devuelve causa raíz, evidencias y acciones recomendadas. Si no se indica objetivo, analiza automáticamente el primer contenedor con anomalías.
-* `/indexar`: Ejecuta una re-indexación incremental SHA-256 del repositorio IaC.
+- `/estado`: Consulta en paralelo la API de Proxmox y muestra CPU, RAM, Swap, Disco y alertas activas de todos los LXC en menos de 1 segundo (sin despertar al LLM).
+- `/diagnostico <servicio|vmid>`: Recolecta telemetría, últimos errores deduplicados de `journalctl` y fragmentos relevantes de Terraform/Ansible, lanza `llama-cli` y devuelve causa raíz, evidencias y acciones recomendadas. Si no se indica objetivo, analiza automáticamente el primer contenedor con anomalías.
+- `/indexar`: Ejecuta una re-indexación incremental SHA-256 del repositorio IaC.
 
-### Benchmark de latencia y memoria
+### 📊 Benchmark de latencia y memoria
 
 ```bash
 # Simulación sin modelo GGUF (útil en desarrollo)
@@ -239,7 +248,7 @@ python scripts/benchmark.py --mock
 
 ---
 
-## Tests
+## 🧪 Tests
 
 La suite completa consta de **26 tests** unitarios y asíncronos (sin requerir conexión a Proxmox, SSH ni modelo GGUF):
 
