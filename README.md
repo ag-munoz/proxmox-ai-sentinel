@@ -1,0 +1,248 @@
+# proxmox-ai-sentinel
+
+Agente AIOps **100 % self-hosted** en Python para monitorizar, correlacionar y diagnosticar contenedores LXC en **Proxmox VE**, diseñado específicamente para ejecutarse dentro de un homelab con recursos limitados (8 GB de RAM compartidos en todo el nodo) sin mantener modelos de IA residentes en memoria.
+
+> **Filosofía de diseño:** *Recolección y filtrado determinista primero; inferencia local efímera solo cuando hace falta.*
+
+---
+
+## Arquitectura
+
+El agente separa la **vigilancia determinista** (telemetría REST + métricas RRD + filtrado estructural de logs) de la **inferencia generativa** (`llama.cpp` lanzado como subproceso bajo demanda con gramática GBNF):
+
+```text
+                    ┌──────────────────────────────────────────┐
+                    │       systemd timer (--check, 10m)       │
+                    │     o comando Telegram (/estado, /diag)  │
+                    └────────────────────┬─────────────────────┘
+                                         │
+                                         ▼
+                     ┌───────────────────────────────────────┐
+                     │  1. Colector Proxmox VE (async httpx) │
+                     │  /status/current + /rrddata (1h)      │
+                     └───────────────────┬───────────────────┘
+                                         │
+                        ¿Supera umbrales (85%) o detenido?
+                        ├── NO  ──► Sale en <1 s (0 MB IA usados)
+                        │
+                        └── SÍ (o /diagnostico manual)
+                                         │
+               ┌─────────────────────────┴─────────────────────────┐
+               ▼                                                   ▼
+┌──────────────────────────────┐                   ┌───────────────────────────────┐
+│ 2. Colector Logs SSH         │                   │ 3. RAG Híbrido IaC (SQLite)   │
+│ journalctl -p err..emerg     │                   │ sqlite-vec + FTS5 + RRF       │
+│ Deduplicación (<380 tokens)  │                   │ (.tf y .yml/.yaml del homelab)│
+└──────────────┬───────────────┘                   └───────────────┬───────────────┘
+               │                                                   │
+               │                                   [Libera modelo ONNX de RAM]
+               └─────────────────────────┬─────────────────────────┘
+                                         ▼
+                     ┌───────────────────────────────────────┐
+                     │ 4. PromptBuilder (ChatML / Gemma-2)   │
+                     │ Presupuesto estricto <= 1500 tokens   │
+                     └───────────────────┬───────────────────┘
+                                         │
+                                         ▼
+                     ┌───────────────────────────────────────┐
+                     │ 5. LlamaRunner (llama-cli efímero)    │
+                     │ Modelo 2B-3B Q4_K_M + gramática GBNF  │
+                     │ Genera DiagnosisReport y libera RAM   │
+                     └───────────────────┬───────────────────┘
+                                         │
+                                         ▼
+                     ┌───────────────────────────────────────┐
+                     │ 6. Notificación Telegram + Cooldown   │
+                     └───────────────────────────────────────┘
+```
+
+### Restricciones de hardware y diseño
+
+* **Nodo objetivo:** HP ProDesk G4 SFF (CPU Intel 8.ª gen con AVX2, 8 GB de RAM compartidos entre todos los servicios).
+* **Contenedor dedicado (`ia-lxc`):** 2.5–3 GB de RAM + 1 GB de swap. En reposo el proceso Python consume ~40 MB; al diagnosticar carga el modelo ONNX de embeddings, lo descarga de RAM antes de invocar `llama-cli` y devuelve toda la memoria al sistema operativo en cuanto termina la inferencia.
+* **Principio de mínimo privilegio:** Token API de Proxmox con rol `PVEAuditor` (solo lectura) y extracción de `journalctl` por SSH sin permisos de escritura.
+* **Sin dependencias pesadas:** Sin PyTorch, sin LangChain y sin servidores LLM permanentes en segundo plano.
+
+---
+
+## Topología del homelab soportada
+
+El enrutador determinista (`Settings.resolve_vmid`) traduce nombres de servicios o CTIDs a su contenedor correspondiente antes de consultar Proxmox o el índice IaC:
+
+| CTID | Hostname | Servicios principales |
+| :--- | :--- | :--- |
+| `100` | `media-lxc` | Jellyfin, Sonarr, cliente torrent |
+| `101` | `proxy-lxc` | Reverse proxy |
+| `102` | `runner-lxc` | Runners CI/CD |
+| `103` | `flowy-lxc` | Automatización de flujos |
+| `104` | `ia-lxc` | `proxmox-ai-sentinel` + `llama-cli` |
+
+*(La definición declarativa de la infraestructura en Terraform y Ansible vive en el repositorio separado `ag-munoz/homelab`, que el módulo RAG indexa localmente en modo solo lectura).*
+
+---
+
+## Estructura del proyecto
+
+```text
+proxmox-ai-sentinel/
+├── pyproject.toml                  # Dependencias y configuración del paquete sentinel
+├── scripts/
+│   └── benchmark.py                # Medición de latencia por fase y pico de RSS (llama-cli)
+├── src/sentinel/
+│   ├── config.py                   # Configuración tipada con pydantic-settings y SecretStr
+│   ├── main.py                     # Orquestador SentinelMonitor, cooldown SQLite y CLI
+│   ├── telegram.py                 # Bot asíncrono Telegram (whitelist + comandos)
+│   ├── collectors/
+│   │   ├── proxmox.py              # Cliente REST Proxmox (/status/current + /rrddata)
+│   │   └── logs.py                 # Colector SSH y compresor determinista (<380 tokens)
+│   ├── rag/
+│   │   ├── indexer.py              # Chunking HCL/YAML, SHA-256 incremental y FastEmbed ONNX
+│   │   └── retriever.py            # Búsqueda híbrida sqlite-vec + FTS5 con RRF
+│   └── llm/
+│       ├── schemas.py              # Modelo DiagnosisReport y gramática GBNF estricta
+│       ├── prompt.py               # PromptBuilder acotado en tokens (ChatML y Gemma)
+│       └── runner.py               # Ejecutor efímero de llama-cli vía asyncio subprocess
+└── tests/
+    ├── test_proxmox.py             # Tests de API Proxmox, métricas RRD y umbrales
+    ├── test_logs.py                # Tests de filtrado, deduplicación y techo de tokens
+    ├── test_rag.py                 # Tests de chunking IaC, indexación incremental y RRF
+    ├── test_llm.py                 # Tests de GBNF, parsing JSON, PromptBuilder y LlamaRunner
+    └── test_phase4.py              # Tests de fast-path --check, cooldown, ONNX unload y bot
+```
+
+---
+
+## Stack técnico
+
+* **Core y validación:** Python 3.12+, `pydantic` v2, `pydantic-settings`, `httpx` (HTTP/2 asíncrono).
+* **RAG híbrido local:** `sqlite-vec` (búsqueda vectorial) + SQLite `FTS5` (búsqueda léxica BM25) fusionados con *Reciprocal Rank Fusion* (RRF) + `fastembed` (`BAAI/bge-small-en-v1.5` sobre ONNX Runtime).
+* **Inferencia local:** `llama.cpp` (`llama-cli` compilado con `-DGGML_AVX2=ON`) ejecutando modelos cuantizados `Q4_K_M` (`Qwen2.5-Coder-3B-Instruct` o `Gemma-2-2B-it`) con salida restringida mediante gramática **GBNF**.
+* **Interfaz y automatización:** Telegram Bot API (`httpx` long-polling sin librerías extra) + `systemd` (`timer` + `service`).
+
+---
+
+## Instalación y despliegue en LXC
+
+### 1. Requisitos previos en `ia-lxc`
+
+```bash
+sudo apt update && sudo apt install -y \
+  git cmake build-essential python3 python3-venv python3-pip openssh-client curl
+```
+
+### 2. Compilar `llama-cli` con AVX2 y descargar un modelo GGUF
+
+```bash
+git clone --depth 1 [https://github.com/ggml-org/llama.cpp.git](https://github.com/ggml-org/llama.cpp.git) ~/llama.cpp
+cmake -S ~/llama.cpp -B ~/llama.cpp/build -DGGML_AVX2=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON
+cmake --build ~/llama.cpp/build --target llama-cli -j 4
+
+mkdir -p ~/models
+curl -L -o ~/models/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  "[https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf)"
+```
+
+### 3. Instalar `proxmox-ai-sentinel`
+
+```bash
+git clone [https://github.com/ag-munoz/proxmox-ai-sentinel.git](https://github.com/ag-munoz/proxmox-ai-sentinel.git) ~/proxmox-ai-sentinel
+git clone [https://github.com/ag-munoz/homelab.git](https://github.com/ag-munoz/homelab.git) ~/homelab
+
+cd ~/proxmox-ai-sentinel
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -e ".[dev]"
+```
+
+### 4. Configurar `.env`
+
+Crea el fichero `.env` en la raíz del proyecto (`chmod 600 .env`):
+
+```dotenv
+# Proxmox VE (token de solo lectura PVEAuditor)
+PVE_URL=[https://192.168.1.10:8006](https://192.168.1.10:8006)
+PVE_TOKEN_ID=sentinel@pve!monitor
+PVE_SECRET=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+PVE_NODE=pve
+PVE_VERIFY_SSL=false
+
+# Umbrales de detección determinista
+CPU_ALERT_THRESHOLD=85.0
+MEM_ALERT_THRESHOLD=85.0
+
+# Recolección de logs vía SSH (salto por host Proxmox con pct exec)
+SSH_USER=sentinel
+SSH_KEY_PATH=/home/sentinel/.ssh/id_ed25519
+SSH_VIA_PROXMOX_HOST=true
+PROXMOX_SSH_HOST=192.168.1.10
+
+# RAG local (Terraform / Ansible)
+RAG_DB_PATH=/home/sentinel/proxmox-ai-sentinel/data/rag.sqlite3
+INFRA_REPO_PATH=/home/sentinel/homelab
+
+# Inferencia efímera llama.cpp
+LLM_MODEL_PATH=/home/sentinel/models/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf
+LLAMA_BINARY_PATH=/home/sentinel/llama.cpp/build/bin/llama-cli
+LLM_PROMPT_FORMAT=chatml
+LLM_CONTEXT_SIZE=2048
+LLM_MAX_TOKENS=384
+LLM_THREADS=4
+LLM_TIMEOUT=45.0
+
+# Bot de Telegram y alertas proactivas
+TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
+TELEGRAM_ALLOWED_CHAT_IDS=[123456789]
+ALERT_COOLDOWN_SECONDS=3600
+STATE_DB_PATH=/home/sentinel/proxmox-ai-sentinel/data/sentinel_state.sqlite3
+```
+
+---
+
+## Uso
+
+### Comandos CLI
+
+```bash
+# Indexar de forma incremental los ficheros .tf y .yml/.yaml del repositorio homelab
+.venv/bin/python -m sentinel.main --index
+
+# Ejecutar ronda de vigilancia determinista (sale en <1 s si todo está sano)
+.venv/bin/python -m sentinel.main --check
+
+# Ejecutar diagnóstico puntual sobre un servicio o CTID (salida JSON estructurada)
+.venv/bin/python -m sentinel.main --diagnose jellyfin
+.venv/bin/python -m sentinel.main --diagnose 100
+
+# Iniciar el bot interactivo de Telegram
+.venv/bin/python -m sentinel.main --bot
+```
+
+### Comandos disponibles en Telegram
+
+* `/estado`: Consulta en paralelo la API de Proxmox y muestra CPU, RAM, Swap, Disco y alertas activas de todos los LXC en menos de 1 segundo (sin despertar al LLM).
+* `/diagnostico <servicio|vmid>`: Recolecta telemetría, últimos errores deduplicados de `journalctl` y fragmentos relevantes de Terraform/Ansible, lanza `llama-cli` y devuelve causa raíz, evidencias y acciones recomendadas. Si no se indica objetivo, analiza automáticamente el primer contenedor con anomalías.
+* `/indexar`: Ejecuta una re-indexación incremental SHA-256 del repositorio IaC.
+
+### Benchmark de latencia y memoria
+
+```bash
+# Simulación sin modelo GGUF (útil en desarrollo)
+python scripts/benchmark.py --mock
+
+# Medición real en ia-lxc (mide latencia fría y pico RSS de llama-cli)
+.venv/bin/python scripts/benchmark.py \
+  --model /home/sentinel/models/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
+  --binary /home/sentinel/llama.cpp/build/bin/llama-cli \
+  --format chatml \
+  --threads 4
+```
+
+---
+
+## Tests
+
+La suite completa consta de **26 tests** unitarios y asíncronos (sin requerir conexión a Proxmox, SSH ni modelo GGUF):
+
+```bash
+python -m pytest -v
+```
