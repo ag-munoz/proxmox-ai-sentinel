@@ -142,20 +142,20 @@ sudo apt update && sudo apt install -y \
 ### 2. Compilar `llama-cli` con AVX2 y descargar un modelo GGUF
 
 ```bash
-git clone --depth 1 [https://github.com/ggml-org/llama.cpp.git](https://github.com/ggml-org/llama.cpp.git) ~/llama.cpp
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/llama.cpp
 cmake -S ~/llama.cpp -B ~/llama.cpp/build -DGGML_AVX2=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON
 cmake --build ~/llama.cpp/build --target llama-cli -j 4
 
 mkdir -p ~/models
 curl -L -o ~/models/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
-  "[https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf)"
+  "https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf"
 ```
 
 ### 3. Instalar `proxmox-ai-sentinel`
 
 ```bash
-git clone [https://github.com/ag-munoz/proxmox-ai-sentinel.git](https://github.com/ag-munoz/proxmox-ai-sentinel.git) ~/proxmox-ai-sentinel
-git clone [https://github.com/ag-munoz/homelab.git](https://github.com/ag-munoz/homelab.git) ~/homelab
+git clone https://github.com/ag-munoz/proxmox-ai-sentinel.git ~/proxmox-ai-sentinel
+git clone https://github.com/ag-munoz/homelab.git ~/homelab
 
 cd ~/proxmox-ai-sentinel
 python3 -m venv .venv
@@ -169,7 +169,7 @@ Crea el fichero `.env` en la raíz del proyecto (`chmod 600 .env`):
 
 ```dotenv
 # Proxmox VE (token de solo lectura PVEAuditor)
-PVE_URL=[https://192.168.1.10:8006](https://192.168.1.10:8006)
+PVE_URL=https://192.168.1.10:8006
 PVE_TOKEN_ID=sentinel@pve!monitor
 PVE_SECRET=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 PVE_NODE=pve
