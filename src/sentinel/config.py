@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     pve_token_id: str
     pve_secret: SecretStr
     pve_node: str = "pve"
-    pve_verify_ssl: bool | str = False
+    pve_verify_ssl: bool = False
 
     # Umbrales para alertas proactivas sin despertar al LLM
     cpu_alert_threshold: float = Field(default=85.0, ge=1.0, le=100.0)
@@ -64,6 +64,18 @@ class Settings(BaseSettings):
     telegram_allowed_chat_ids: list[int] = Field(default_factory=list)
     alert_cooldown_seconds: int = Field(default=3600, ge=0)
     state_db_path: str = "data/sentinel_state.sqlite3"
+
+    # Bot de Telegram y vigilancia periódica
+    telegram_bot_token: SecretStr | None = None
+    telegram_allowed_chat_ids: list[int] = Field(default_factory=list)
+    alert_cooldown_seconds: int = Field(default=3600, ge=0)
+    state_db_path: str = "data/sentinel_state.sqlite3"
+
+    # API HTTP / Recuadro de chat Web
+    web_host: str = "0.0.0.0"
+    web_port: int = Field(default=8080, ge=1, le=65535)
+    web_cors_origins: str = "*"
+    web_api_token: SecretStr | None = None
 
     def resolve_vmid(self, text: str) -> int | None:
         """Busca si el texto menciona un servicio conocido o un CTID numérico explícito."""

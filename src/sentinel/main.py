@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from sentinel.collectors.logs import LogCollectionError, LogCollector
 from sentinel.collectors.proxmox import LXCDetail, ProxmoxClient
 from sentinel.config import Settings
@@ -21,6 +23,33 @@ from sentinel.rag.retriever import InfraRetriever
 from sentinel.telegram import TelegramBot
 
 logger = logging.getLogger("sentinel")
+
+_ANALYTICAL_KEYWORDS: tuple[str, ...] = (
+    "por que",
+    "por qué",
+    "porque",
+    "error",
+    "fallo",
+    "log",
+    "lento",
+    "terraform",
+    "ansible",
+    "configur",
+    "asignad",
+    "puerto",
+    "recomienda",
+    "solucion",
+    "diagnost",
+    "analiz",
+    "compar",
+    "mas ram",
+    "más ram",
+    "mas cpu",
+    "más cpu",
+    "explica",
+    "que pasa",
+    "qué pasa",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +62,21 @@ class CheckCycleResult:
     alerts_sent: int
     suppressed_by_cooldown: int
     elapsed_ms: int
+
+
+class ChatAnswer(BaseModel):
+    """Respuesta unificada para interfaz de chat web, CLI --ask o Telegram."""
+
+    model_config = ConfigDict(frozen=True)
+
+    question: str
+    answer: str
+    used_llm: bool
+    confidence: str = "high"
+    target_vmid: int | None = None
+    target_hostname: str | None = None
+    sources: list[str] = Field(default_factory=list)
+    duration_ms: int = Field(ge=0)
 
 
 class AlertStateStore:
@@ -164,7 +208,7 @@ class SentinelMonitor:
             details = await asyncio.gather(*(pve.get_lxc_detail(vmid) for vmid in vmids))
             return list(details)
 
-    def _retrieve_rag_context(self, query: str, *, vmid: int) -> str | None:
+    def _retrieve_rag_context(self, query: str, *, vmid: int | None = None) -> str | None:
         """Consulta el índice híbrido si existe en disco y libera ONNX de RAM inmediatamente."""
         db_path = Path(self.settings.rag_db_path)
         if not db_path.is_file():
@@ -174,6 +218,8 @@ class SentinelMonitor:
         try:
             with InfraRetriever(db_path, embedder=embedder) as retriever:
                 result = retriever.search(query, top_k=3, vmid=vmid)
+                if not result.chunks and vmid is not None:
+                    result = retriever.search(query, top_k=3, vmid=None)
                 return result.to_compact_context(max_tokens=420)
         finally:
             unload_fn = getattr(embedder, "unload", None)
@@ -200,6 +246,107 @@ class SentinelMonitor:
         except LogCollectionError as exc:
             logger.warning("No se pudieron recolectar logs de %s (%d): %s", c.name, c.vmid, exc)
             return f"[LXC {c.vmid} | {c.name}] Error recolectando logs SSH: {exc}"
+
+    @staticmethod
+    def _format_quick_status_answer(
+        details: list[LXCDetail],
+        selected: LXCDetail | None,
+    ) -> str:
+        if selected is not None:
+            c = selected.current
+            base = (
+                f"{c.name} (CTID {c.vmid}) está {c.status}: "
+                f"CPU {c.cpu_pct:.1f}% ({c.cpus} vCPU), "
+                f"RAM {c.mem_pct:.1f}% ({c.mem_bytes // (1024 * 1024)}/{c.maxmem_bytes // (1024 * 1024)} MB), "
+                f"Swap {c.swap_pct:.1f}%, Disco {c.disk_pct:.1f}%."
+            )
+            if selected.warnings:
+                warns = "; ".join(w.message for w in selected.warnings)
+                return f"{base} Alertas activas: {warns}."
+            return f"{base} Sin alertas activas."
+
+        lines = [f"Estado actual de los {len(details)} contenedores LXC:"]
+        for d in sorted(details, key=lambda item: item.current.vmid):
+            c = d.current
+            flag = "⚠️" if d.has_anomalies else "✅"
+            lines.append(
+                f"{flag} {c.vmid} ({c.name}) [{c.status}]: "
+                f"CPU {c.cpu_pct:.1f}%, RAM {c.mem_pct:.1f}%, Swap {c.swap_pct:.1f}%, Disco {c.disk_pct:.1f}%"
+            )
+        return "\n".join(lines)
+
+    async def ask(self, question: str) -> ChatAnswer:
+        """Responde cualquier consulta sobre el homelab (ruta rápida o LLM efímero + RAG)."""
+        started = time.perf_counter()
+        cleaned_q = question.strip()
+        if not cleaned_q:
+            raise ValueError("La consulta no puede estar vacía.")
+
+        details = await self.collect_all_details()
+        if not details:
+            raise ValueError("No hay contenedores LXC disponibles en Proxmox.")
+
+        by_vmid = {d.current.vmid: d for d in details}
+        resolved_vmid = self.settings.resolve_vmid(cleaned_q)
+        selected = by_vmid.get(resolved_vmid) if resolved_vmid is not None else None
+        if selected is None:
+            lowered = cleaned_q.lower()
+            for d in details:
+                if d.current.name.lower() in lowered:
+                    selected = d
+                    break
+
+        lowered_q = cleaned_q.lower()
+        needs_reasoning = any(kw in lowered_q for kw in _ANALYTICAL_KEYWORDS) or any(
+            d.has_anomalies for d in ([selected] if selected else details)
+        )
+
+        # Ruta rápida determinista (<200 ms, sin despertar al LLM) para consultas directas de estado
+        if not needs_reasoning:
+            answer_text = self._format_quick_status_answer(details, selected)
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            return ChatAnswer(
+                question=cleaned_q,
+                answer=answer_text,
+                used_llm=False,
+                confidence="high",
+                target_vmid=selected.current.vmid if selected else None,
+                target_hostname=selected.current.name if selected else None,
+                sources=["proxmox_api"],
+                duration_ms=elapsed_ms,
+            )
+
+        # Ruta analítica con LLM efímero: incluye telemetría global de todos los LXC
+        sources = ["proxmox_api"]
+        logs_context: str | None = None
+        target_for_logs = selected or next((d for d in details if d.has_anomalies), None)
+        if target_for_logs is not None:
+            logs_context = await self._collect_logs_safe(target_for_logs)
+            sources.append(f"journalctl:{target_for_logs.current.vmid}")
+
+        rag_vmid = selected.current.vmid if selected else None
+        rag_context = self._retrieve_rag_context(cleaned_q, vmid=rag_vmid)
+        if rag_context and "Sin fragmentos" not in rag_context:
+            sources.append("rag_iac")
+
+        chat_res = await self.llama_runner.answer_question(
+            cleaned_q,
+            telemetry=details,
+            logs=logs_context,
+            rag_context=rag_context,
+            prompt_format=self.settings.llm_prompt_format,
+        )
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        return ChatAnswer(
+            question=cleaned_q,
+            answer=chat_res.response.answer,
+            used_llm=True,
+            confidence=chat_res.response.confidence,
+            target_vmid=selected.current.vmid if selected else None,
+            target_hostname=selected.current.name if selected else None,
+            sources=sources,
+            duration_ms=elapsed_ms,
+        )
 
     async def diagnose_lxc(
         self,
@@ -385,6 +532,7 @@ class SentinelMonitor:
             on_status=self.collect_all_details,
             on_diagnose=self.diagnose_target,
             on_index=_index_wrapper,
+            on_ask=self.ask,
         )
 
 
@@ -403,6 +551,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--bot",
         action="store_true",
         help="Inicia el bot interactivo de Telegram en modo long-polling.",
+    )
+    mode.add_argument(
+        "--web",
+        action="store_true",
+        help="Inicia el servidor HTTP de consultas (/api/chat y recuadro web).",
+    )
+    mode.add_argument(
+        "--ask",
+        metavar="QUESTION",
+        help="Formula una pregunta en lenguaje natural sobre el estado o IaC del homelab.",
     )
     mode.add_argument(
         "--diagnose",
@@ -435,6 +593,11 @@ async def _async_main(args: argparse.Namespace) -> int:
             )
             return 0
 
+        if args.ask is not None:
+            ans = await monitor.ask(args.ask)
+            print(json.dumps(ans.model_dump(), ensure_ascii=False, indent=2))
+            return 0
+
         if args.diagnose is not None:
             _, report = await monitor.diagnose_target(args.diagnose)
             print(json.dumps(report.model_dump(), ensure_ascii=False, indent=2))
@@ -444,6 +607,24 @@ async def _async_main(args: argparse.Namespace) -> int:
             repo_dir = None if args.index == "__FROM_SETTINGS__" else args.index
             stats = monitor.index_infrastructure(repo_dir)
             print(json.dumps(stats.model_dump(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.web:
+            from sentinel.web import SentinelWebServer
+
+            token = (
+                settings.web_api_token.get_secret_value()
+                if settings.web_api_token is not None
+                else None
+            )
+            server = SentinelWebServer(
+                monitor,
+                host=settings.web_host,
+                port=settings.web_port,
+                cors_origins=settings.web_cors_origins,
+                api_token=token,
+            )
+            await server.serve_forever()
             return 0
 
         if args.bot:

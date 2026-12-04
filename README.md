@@ -5,24 +5,26 @@
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF_AVX2-181717?style=flat&logo=cplusplus&logoColor=white)]()
 [![SQLite](https://img.shields.io/badge/SQLite-vec_+_FTS5-003B57?style=flat&logo=sqlite&logoColor=white)]()
 [![ONNX](https://img.shields.io/badge/ONNX_Runtime-FastEmbed-005CED?style=flat&logo=onnx&logoColor=white)]()
+[![Web API](https://img.shields.io/badge/HTTP_Chat_API-AsyncIO-10B981?style=flat&logo=fastapi&logoColor=white)]()
 [![Telegram](https://img.shields.io/badge/Telegram_Bot-26A5E4?style=flat&logo=telegram&logoColor=white)]()
-[![Tests](https://img.shields.io/badge/Tests-26_Passed-2EA44F?style=flat&logo=pytest&logoColor=white)]()
+[![Tests](https://img.shields.io/badge/Tests-28_Passed-2EA44F?style=flat&logo=pytest&logoColor=white)]()
 [![Status](https://img.shields.io/badge/Status-Active-success.svg)]()
 
-Agente AIOps **100 % self-hosted** en Python para monitorizar, correlacionar y diagnosticar contenedores LXC en **Proxmox VE**, diseñado específicamente para ejecutarse dentro de un homelab con recursos limitados (8 GB de RAM compartidos en todo el nodo) sin mantener modelos de IA residentes en memoria.
+Agente AIOps **100 % self-hosted** en Python para monitorizar, consultar en lenguaje natural, correlacionar y diagnosticar contenedores LXC en **Proxmox VE**, diseñado específicamente para ejecutarse dentro de un homelab con recursos limitados (8 GB de RAM compartidos en todo el nodo) sin mantener modelos de IA residentes en memoria.
 
-> **Filosofía de diseño:** *Recolección y filtrado determinista primero; inferencia local efímera solo cuando hace falta.*
+> **Filosofía de diseño:** *Recolección, filtrado y consultas directas deterministas primero; inferencia local efímera solo cuando hace falta.*
 
 ---
 
 ## 📐 Arquitectura
 
-El agente separa la **vigilancia determinista** (telemetría REST + métricas RRD + filtrado estructural de logs) de la **inferencia generativa** (`llama.cpp` lanzado como subproceso bajo demanda con gramática GBNF):
+El agente separa la **vigilancia y consulta determinista** (telemetría REST + métricas RRD + filtrado estructural de logs) de la **inferencia generativa** (`llama.cpp` lanzado como subproceso bajo demanda con gramáticas GBNF):
 
 ```text
                     ┌──────────────────────────────────────────┐
-                    │       systemd timer (--check, 10m)       │
-                    │     o comando Telegram (/estado, /diag)  │
+                    │  Web Chat (/api/chat) · CLI (--ask)      │
+                    │  Telegram (chat libre / comandos)        │
+                    │  systemd timer (--check, 10m)            │
                     └────────────────────┬─────────────────────┘
                                          │
                                          ▼
@@ -31,10 +33,10 @@ El agente separa la **vigilancia determinista** (telemetría REST + métricas RR
                      │  /status/current + /rrddata (1h)      │
                      └───────────────────┬───────────────────┘
                                          │
-                        ¿Supera umbrales (85%) o detenido?
-                        ├── NO  ──► Sale en <1 s (0 MB IA usados)
-                        │
-                        └── SÍ (o /diagnostico manual)
+                 ¿Consulta directa de estado o todo sano (<85%)?
+                 ├── SÍ ──► Respuesta determinista en <1 s (0 MB IA)
+                 │
+                 └── NO (anomalía o pregunta analítica / IaC / logs)
                                          │
                ┌─────────────────────────┴─────────────────────────┐
                ▼                                                   ▼
@@ -56,21 +58,23 @@ El agente separa la **vigilancia determinista** (telemetría REST + métricas RR
                      ┌───────────────────────────────────────┐
                      │ 5. LlamaRunner (llama-cli efímero)    │
                      │ Modelo 2B-3B Q4_K_M + gramática GBNF  │
-                     │ Genera DiagnosisReport y libera RAM   │
+                     │ DiagnosisReport / ChatResponse        │
+                     │ (Libera 100 % de RAM al terminar)     │
                      └───────────────────┬───────────────────┘
                                          │
                                          ▼
                      ┌───────────────────────────────────────┐
-                     │ 6. Notificación Telegram + Cooldown   │
+                     │ 6. Respuesta Web / CLI / Telegram     │
+                     │    (+ Cooldown SQLite en alertas)     │
                      └───────────────────────────────────────┘
 ```
 
 ### ⚙️ Restricciones de hardware y diseño
 
 - **Nodo objetivo:** HP ProDesk G4 SFF (CPU Intel 8.ª gen con AVX2, 8 GB de RAM compartidos entre todos los servicios).
-- **Contenedor dedicado (`ia-lxc`):** 2.5–3 GB de RAM + 1 GB de swap. En reposo el proceso Python consume ~40 MB; al diagnosticar carga el modelo ONNX de embeddings, lo descarga de RAM antes de invocar `llama-cli` y devuelve toda la memoria al sistema operativo en cuanto termina la inferencia.
+- **Contenedor dedicado (`ia-lxc`):** 2.5–3 GB de RAM + 1 GB de swap. En reposo el proceso Python consume ~40 MB; al diagnosticar o responder consultas analíticas carga el modelo ONNX de embeddings, lo descarga de RAM antes de invocar `llama-cli` y devuelve toda la memoria al sistema operativo en cuanto termina la inferencia.
 - **Principio de mínimo privilegio:** Token API de Proxmox con rol `PVEAuditor` (solo lectura) y extracción de `journalctl` por SSH sin permisos de escritura.
-- **Sin dependencias pesadas:** Sin PyTorch, sin LangChain y sin servidores LLM permanentes en segundo plano.
+- **Sin dependencias pesadas:** Sin PyTorch, sin LangChain, sin FastAPI y sin servidores LLM permanentes en segundo plano.
 
 ---
 
@@ -96,11 +100,13 @@ El enrutador determinista (`Settings.resolve_vmid`) traduce nombres de servicios
 proxmox-ai-sentinel/
 ├── pyproject.toml                  # Dependencias y configuración del paquete sentinel
 ├── scripts/
-│   └── benchmark.py                # Medición de latencia por fase y pico de RSS (llama-cli)
+│   ├── benchmark.py                # Medición de latencia por fase y pico de RSS (llama-cli)
+│   └── chat_cli.py                 # Chat interactivo en consola (modo real .env y --mock)
 ├── src/sentinel/
 │   ├── config.py                   # Configuración tipada con pydantic-settings y SecretStr
-│   ├── main.py                     # Orquestador SentinelMonitor, cooldown SQLite y CLI
-│   ├── telegram.py                 # Bot asíncrono Telegram (whitelist + comandos)
+│   ├── main.py                     # Orquestador SentinelMonitor, enrutador ask(), cooldown y CLI
+│   ├── web.py                      # Servidor HTTP asíncrono (/api/chat, /api/status y UI Web)
+│   ├── telegram.py                 # Bot asíncrono Telegram (whitelist, chat libre y comandos)
 │   ├── collectors/
 │   │   ├── proxmox.py              # Cliente REST Proxmox (/status/current + /rrddata)
 │   │   └── logs.py                 # Colector SSH y compresor determinista (<380 tokens)
@@ -108,15 +114,16 @@ proxmox-ai-sentinel/
 │   │   ├── indexer.py              # Chunking HCL/YAML, SHA-256 incremental y FastEmbed ONNX
 │   │   └── retriever.py            # Búsqueda híbrida sqlite-vec + FTS5 con RRF
 │   └── llm/
-│       ├── schemas.py              # Modelo DiagnosisReport y gramática GBNF estricta
-│       ├── prompt.py               # PromptBuilder acotado en tokens (ChatML y Gemma)
+│       ├── schemas.py              # Esquemas DiagnosisReport / ChatResponse y gramáticas GBNF
+│       ├── prompt.py               # PromptBuilder acotado en tokens (diagnóstico y chat)
 │       └── runner.py               # Ejecutor efímero de llama-cli vía asyncio subprocess
 └── tests/
     ├── test_proxmox.py             # Tests de API Proxmox, métricas RRD y umbrales
     ├── test_logs.py                # Tests de filtrado, deduplicación y techo de tokens
     ├── test_rag.py                 # Tests de chunking IaC, indexación incremental y RRF
     ├── test_llm.py                 # Tests de GBNF, parsing JSON, PromptBuilder y LlamaRunner
-    └── test_phase4.py              # Tests de fast-path --check, cooldown, ONNX unload y bot
+    ├── test_phase4.py              # Tests de fast-path --check, cooldown, ONNX unload y bot
+    └── test_chat_web.py            # Tests de ask(), API HTTP /api/chat, auth Bearer y UI HTML
 ```
 
 ---
@@ -125,8 +132,8 @@ proxmox-ai-sentinel/
 
 - **Core y validación:** Python 3.12+, `pydantic` v2, `pydantic-settings`, `httpx` (HTTP/2 asíncrono).
 - **RAG híbrido local:** `sqlite-vec` (búsqueda vectorial) + SQLite `FTS5` (búsqueda léxica BM25) fusionados con *Reciprocal Rank Fusion* (RRF) + `fastembed` (`BAAI/bge-small-en-v1.5` sobre ONNX Runtime).
-- **Inferencia local:** `llama.cpp` (`llama-cli` compilado con `-DGGML_AVX2=ON`) ejecutando modelos cuantizados `Q4_K_M` (`Qwen2.5-Coder-3B-Instruct` o `Gemma-2-2B-it`) con salida restringida mediante gramática **GBNF**.
-- **Interfaz y automatización:** Telegram Bot API (`httpx` long-polling sin librerías extra) + `systemd` (`timer` + `service`).
+- **Inferencia local:** `llama.cpp` (`llama-cli` compilado con `-DGGML_AVX2=ON`) ejecutando modelos cuantizados `Q4_K_M` (`Qwen2.5-Coder-3B-Instruct` o `Gemma-2-2B-it`) con salida restringida mediante gramáticas **GBNF** (`DiagnosisReport` y `ChatResponse`).
+- **Interfaces y automatización:** Servidor HTTP `asyncio` sin dependencias extra (`POST /api/chat` con CORS, Bearer token opcional y recuadro web embebido), Telegram Bot API (`httpx` long-polling) y `systemd` (`timer` + `service`).
 
 ---
 
@@ -142,20 +149,20 @@ sudo apt update && sudo apt install -y \
 ### 2. Compilar `llama-cli` con AVX2 y descargar un modelo GGUF
 
 ```bash
-git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ~/llama.cpp
+git clone --depth 1 [https://github.com/ggml-org/llama.cpp.git](https://github.com/ggml-org/llama.cpp.git) ~/llama.cpp
 cmake -S ~/llama.cpp -B ~/llama.cpp/build -DGGML_AVX2=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON
 cmake --build ~/llama.cpp/build --target llama-cli -j 4
 
 mkdir -p ~/models
 curl -L -o ~/models/Qwen2.5-Coder-3B-Instruct-Q4_K_M.gguf \
-  "https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf"
+  "[https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf](https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf)"
 ```
 
 ### 3. Instalar `proxmox-ai-sentinel`
 
 ```bash
-git clone https://github.com/ag-munoz/proxmox-ai-sentinel.git ~/proxmox-ai-sentinel
-git clone https://github.com/ag-munoz/homelab.git ~/homelab
+git clone [https://github.com/ag-munoz/proxmox-ai-sentinel.git](https://github.com/ag-munoz/proxmox-ai-sentinel.git) ~/proxmox-ai-sentinel
+git clone [https://github.com/ag-munoz/homelab.git](https://github.com/ag-munoz/homelab.git) ~/homelab
 
 cd ~/proxmox-ai-sentinel
 python3 -m venv .venv
@@ -169,7 +176,7 @@ Crea el fichero `.env` en la raíz del proyecto (`chmod 600 .env`):
 
 ```dotenv
 # Proxmox VE (token de solo lectura PVEAuditor)
-PVE_URL=https://192.168.1.10:8006
+PVE_URL=[https://192.168.1.10:8006](https://192.168.1.10:8006)
 PVE_TOKEN_ID=sentinel@pve!monitor
 PVE_SECRET=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 PVE_NODE=pve
@@ -178,6 +185,12 @@ PVE_VERIFY_SSL=false
 # Umbrales de detección determinista
 CPU_ALERT_THRESHOLD=85.0
 MEM_ALERT_THRESHOLD=85.0
+
+# Servidor Web / API de Chat (--web)
+WEB_HOST=0.0.0.0
+WEB_PORT=8080
+WEB_CORS_ORIGINS=*
+# WEB_API_TOKEN=cambia-este-token-secreto
 
 # Recolección de logs vía SSH (salto por host Proxmox con pct exec)
 SSH_USER=sentinel
@@ -198,7 +211,7 @@ LLM_MAX_TOKENS=384
 LLM_THREADS=4
 LLM_TIMEOUT=45.0
 
-# Bot de Telegram y alertas proactivas
+# Bot de Telegram y alertas proactivas (opcional)
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGHIjklMNOpqrsTUVwxyz
 TELEGRAM_ALLOWED_CHAT_IDS=[123456789]
 ALERT_COOLDOWN_SECONDS=3600
@@ -209,7 +222,7 @@ STATE_DB_PATH=/home/sentinel/proxmox-ai-sentinel/data/sentinel_state.sqlite3
 
 ## 🤖 Uso
 
-### 💻 Comandos CLI
+### 💻 Comandos CLI y Chat en Consola
 
 ```bash
 # Indexar de forma incremental los ficheros .tf y .yml/.yaml del repositorio homelab
@@ -218,16 +231,42 @@ STATE_DB_PATH=/home/sentinel/proxmox-ai-sentinel/data/sentinel_state.sqlite3
 # Ejecutar ronda de vigilancia determinista (sale en <1 s si todo está sano)
 .venv/bin/python -m sentinel.main --check
 
-# Ejecutar diagnóstico puntual sobre un servicio o CTID (salida JSON estructurada)
+# Hacer una pregunta en lenguaje natural desde terminal (salida JSON estructurada)
+.venv/bin/python -m sentinel.main --ask "¿Cómo está jellyfin?"
+.venv/bin/python -m sentinel.main --ask "¿Qué contenedor consume más RAM ahora mismo?"
+
+# Abrir sesión de chat interactiva continua en consola (o --mock sin modelo/Proxmox)
+.venv/bin/python scripts/chat_cli.py
+.venv/bin/python scripts/chat_cli.py --mock
+
+# Ejecutar diagnóstico puntual sobre un servicio o CTID (salida JSON DiagnosisReport)
 .venv/bin/python -m sentinel.main --diagnose jellyfin
 .venv/bin/python -m sentinel.main --diagnose 100
+
+# Iniciar el servidor HTTP de consultas (/api/chat y recuadro web)
+.venv/bin/python -m sentinel.main --web
 
 # Iniciar el bot interactivo de Telegram
 .venv/bin/python -m sentinel.main --bot
 ```
 
-### 💬 Comandos disponibles en Telegram
+### 🌐 API HTTP e Interfaz Web (`--web`)
 
+Al ejecutar `python -m sentinel.main --web`, el agente levanta un servidor ligero en `http://<IP_IA_LXC>:8080`:
+
+- **`GET /`**: Interfaz web autocontenida con recuadro de chat listo para consultar el homelab desde el navegador.
+- **`GET /api/status`**: Devuelve en JSON la telemetría en tiempo real de todos los contenedores LXC.
+- **`POST /api/chat`**: Endpoint pensado para integrar un recuadro de consulta en cualquier dashboard o aplicación externa (con soporte CORS configurable en `WEB_CORS_ORIGINS` y autenticación opcional mediante `Authorization: Bearer <WEB_API_TOKEN>`):
+
+```bash
+curl -X POST http://localhost:8080/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"question": "¿Cuánta RAM tiene asignada media-lxc en Terraform?"}'
+```
+
+### 💬 Chat y Comandos en Telegram
+
+- **Consulta libre (sin `/`):** Cualquier mensaje escrito directamente (*"¿Cómo está proxy-lxc?"*, *"¿Por qué falla sonarr?"*) se enruta automáticamente a `SentinelMonitor.ask()`.
 - `/estado`: Consulta en paralelo la API de Proxmox y muestra CPU, RAM, Swap, Disco y alertas activas de todos los LXC en menos de 1 segundo (sin despertar al LLM).
 - `/diagnostico <servicio|vmid>`: Recolecta telemetría, últimos errores deduplicados de `journalctl` y fragmentos relevantes de Terraform/Ansible, lanza `llama-cli` y devuelve causa raíz, evidencias y acciones recomendadas. Si no se indica objetivo, analiza automáticamente el primer contenedor con anomalías.
 - `/indexar`: Ejecuta una re-indexación incremental SHA-256 del repositorio IaC.
@@ -250,7 +289,7 @@ python scripts/benchmark.py --mock
 
 ## 🧪 Tests
 
-La suite completa consta de **26 tests** unitarios y asíncronos (sin requerir conexión a Proxmox, SSH ni modelo GGUF):
+La suite completa consta de **28 tests** unitarios y asíncronos (sin requerir conexión a Proxmox, SSH ni modelo GGUF):
 
 ```bash
 python -m pytest -v

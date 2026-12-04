@@ -19,6 +19,14 @@ DEFAULT_SYSTEM_PROMPT = (
     "con acciones seguras y concretas."
 )
 
+CHAT_SYSTEM_PROMPT = (
+    "Eres sentinel, el asistente AIOps del homelab en Proxmox VE. "
+    "Responde de forma clara, directa y concisa en español usando únicamente la telemetría, "
+    "logs e infraestructura (Terraform/Ansible) proporcionados. "
+    "Si un dato no aparece en el contexto, dilo sin inventarlo. "
+    'Devuelve exclusivamente un JSON válido con las claves "answer" y "confidence".'
+)
+
 
 class BuiltPrompt(BaseModel):
     """Prompt formateado y acotado en tokens listo para pasar a llama-cli."""
@@ -196,3 +204,43 @@ class PromptBuilder:
             estimated_tokens=estimate_tokens(rendered),
             truncated_sections=truncated,
         )
+    
+    CHAT_SYSTEM_PROMPT = (
+    "Eres sentinel, el asistente AIOps del homelab en Proxmox VE. "
+    "Responde de forma clara, directa y concisa en español usando únicamente la telemetría, "
+    "logs e infraestructura (Terraform/Ansible) proporcionados. "
+    "Si un dato no aparece en el contexto, dilo sin inventarlo. "
+    'Devuelve exclusivamente un JSON válido con las claves "answer" y "confidence".'
+    )
+
+    def build_chat(
+        self,
+        question: str,
+        *,
+        telemetry: LXCDetail | Sequence[LXCDetail] | str | None = None,
+        logs: LXCLogReport | Sequence[LXCLogReport] | str | None = None,
+        rag_context: RetrievalResult | str | None = None,
+    ) -> BuiltPrompt:
+        """Construye un prompt acotado en tokens para responder preguntas en lenguaje natural."""
+        original_system = self.system_prompt
+        try:
+            self.system_prompt = CHAT_SYSTEM_PROMPT
+            built = self.build(
+                question,
+                telemetry=telemetry,
+                logs=logs,
+                rag_context=rag_context,
+            )
+            prompt_text = built.prompt_text.replace(
+                "Diagnóstico JSON:",
+                "Respuesta JSON:",
+            )
+            return BuiltPrompt(
+                format=built.format,
+                prompt_text=prompt_text,
+                estimated_tokens=estimate_tokens(prompt_text),
+                truncated_sections=built.truncated_sections,
+            )
+        finally:
+            self.system_prompt = original_system
+    

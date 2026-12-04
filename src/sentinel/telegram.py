@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 StatusHandler = Callable[[], Awaitable[list[LXCDetail]]]
 DiagnoseHandler = Callable[[str], Awaitable[tuple[LXCDetail, DiagnosisReport]]]
 IndexHandler = Callable[[], Awaitable[str]]
+AskHandler = Callable[[str], Awaitable[Any]]
 
 _SEVERITY_ICON: dict[str, str] = {
     "healthy": "🟢",
@@ -92,7 +93,7 @@ def format_diagnosis_message(
 
 
 class TelegramBot:
-    """Cliente asíncrono minimalista para Telegram Bot API (long-polling y alertas)."""
+    """Cliente asíncrono minimalista para Telegram Bot API (long-polling, chat y alertas)."""
 
     def __init__(
         self,
@@ -102,6 +103,7 @@ class TelegramBot:
         on_status: StatusHandler | None = None,
         on_diagnose: DiagnoseHandler | None = None,
         on_index: IndexHandler | None = None,
+        on_ask: AskHandler | None = None,
         poll_timeout: int = 25,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -111,6 +113,7 @@ class TelegramBot:
         self.on_status = on_status
         self.on_diagnose = on_diagnose
         self.on_index = on_index
+        self.on_ask = on_ask
         self.poll_timeout = poll_timeout
 
         base_url = f"https://api.telegram.org/bot{token.strip()}"
@@ -213,6 +216,32 @@ class TelegramBot:
         return next_offset
 
     async def _handle_command(self, chat_id: int, raw_text: str) -> None:
+        if not raw_text:
+            return
+
+        # Cualquier mensaje sin "/" se trata como consulta en lenguaje natural
+        if not raw_text.startswith("/"):
+            if self.on_ask is None:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Modo consulta libre no configurado. Usa <code>/estado</code> o <code>/diagnostico &lt;servicio|vmid&gt;</code>.",
+                )
+                return
+            await self.send_chat_action(chat_id, "typing")
+            try:
+                result = await self.on_ask(raw_text)
+                answer_text = result.answer if hasattr(result, "answer") else str(result)
+                await self.send_message(chat_id, html.escape(answer_text))
+            except ValueError as exc:
+                await self.send_message(chat_id, f"⚠️ {html.escape(str(exc))}")
+            except Exception as exc:
+                logger.exception("Error respondiendo consulta libre en Telegram")
+                await self.send_message(
+                    chat_id,
+                    f"❌ Error procesando consulta: <code>{html.escape(str(exc))}</code>",
+                )
+            return
+
         parts = raw_text.split(maxsplit=1)
         cmd_token = parts[0].split("@", 1)[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -220,7 +249,7 @@ class TelegramBot:
         if cmd_token in ("/start", "/help"):
             help_text = (
                 "🤖 <b>proxmox-ai-sentinel</b>\n"
-                "Comandos disponibles:\n"
+                "Escribe cualquier pregunta directamente en lenguaje natural o usa:\n"
                 "• <code>/estado</code> — Telemetría rápida de todos los LXC (sin LLM)\n"
                 "• <code>/diagnostico &lt;servicio|vmid&gt;</code> — Análisis con logs, IaC e IA local\n"
                 "• <code>/indexar</code> — Re-indexar repositorio Terraform/Ansible"
@@ -285,7 +314,7 @@ class TelegramBot:
 
         await self.send_message(
             chat_id,
-            "Comando no reconocido. Usa <code>/estado</code> o <code>/diagnostico &lt;servicio|vmid&gt;</code>.",
+            "Comando no reconocido. Escribe tu pregunta directamente o usa <code>/estado</code>.",
         )
 
     async def run_polling(self, *, stop_event: asyncio.Event | None = None) -> None:
