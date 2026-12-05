@@ -12,17 +12,7 @@ ConfidenceLevel = Literal["low", "medium", "high"]
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 DIAGNOSIS_GBNF_GRAMMAR: str = r"""
-root ::= "{" ws
-  "\"vmid\":" ws positive-int "," ws
-  "\"hostname\":" ws non-empty-string "," ws
-  "\"severity\":" ws severity-enum "," ws
-  "\"confidence\":" ws confidence-enum "," ws
-  "\"summary\":" ws non-empty-string "," ws
-  "\"root_cause\":" ws non-empty-string "," ws
-  "\"evidence\":" ws string-array "," ws
-  "\"recommended_actions\":" ws string-array
-ws "}" ws
-
+root ::= "{" ws "\"vmid\":" ws positive-int "," ws "\"hostname\":" ws non-empty-string "," ws "\"severity\":" ws severity-enum "," ws "\"confidence\":" ws confidence-enum "," ws "\"summary\":" ws non-empty-string "," ws "\"root_cause\":" ws non-empty-string "," ws "\"evidence\":" ws string-array "," ws "\"recommended_actions\":" ws string-array ws "}" ws
 severity-enum ::= "\"healthy\"" | "\"warning\"" | "\"critical\""
 confidence-enum ::= "\"low\"" | "\"medium\"" | "\"high\""
 positive-int ::= [1-9] [0-9]*
@@ -34,11 +24,7 @@ ws ::= [ \t\n\r]*
 """.strip() + "\n"
 
 CHAT_GBNF_GRAMMAR: str = r"""
-root ::= "{" ws
-  "\"answer\":" ws non-empty-string "," ws
-  "\"confidence\":" ws confidence-enum
-ws "}" ws
-
+root ::= "{" ws "\"answer\":" ws non-empty-string "," ws "\"confidence\":" ws confidence-enum ws "}" ws
 confidence-enum ::= "\"low\"" | "\"medium\"" | "\"high\""
 non-empty-string ::= "\"" string-char+ "\""
 string-char ::= [^"\\\x00-\x1f] | "\\" escape-seq

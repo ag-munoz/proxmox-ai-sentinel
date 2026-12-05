@@ -137,6 +137,7 @@ class LlamaRunner:
             str(self.threads),
             "--temp",
             "0.1",
+            "--simple-io",
             "--single-turn",
             "--no-display-prompt",
             "-p",
