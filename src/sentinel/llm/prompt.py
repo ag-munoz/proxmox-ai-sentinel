@@ -27,6 +27,14 @@ CHAT_SYSTEM_PROMPT = (
     'Devuelve exclusivamente un JSON válido con las claves "answer" y "confidence".'
 )
 
+CHAT_STREAM_SYSTEM_PROMPT = (
+    "Eres sentinel, el asistente AIOps del homelab en Proxmox VE. "
+    "Responde de forma clara, directa y concisa en español usando únicamente la telemetría, "
+    "logs e infraestructura (Terraform/Ansible) proporcionados. "
+    "Si un dato no aparece en el contexto, dilo sin inventarlo. "
+    "Responde directamente en texto plano o Markdown ligero, sin envolver la salida en JSON."
+)
+
 
 class BuiltPrompt(BaseModel):
     """Prompt formateado y acotado en tokens listo para pasar a llama-cli."""
@@ -243,4 +251,24 @@ class PromptBuilder:
             )
         finally:
             self.system_prompt = original_system
-    
+
+    def build_chat_stream(
+        self,
+        question: str,
+        *,
+        telemetry: LXCDetail | Sequence[LXCDetail] | str | None = None,
+        logs: LXCLogReport | Sequence[LXCLogReport] | str | None = None,
+        rag_context: RetrievalResult | str | None = None,
+    ) -> BuiltPrompt:
+        """Construye un prompt de consulta para salida en streaming (texto directo sin JSON)."""
+        original_system = self.system_prompt
+        try:
+            self.system_prompt = CHAT_STREAM_SYSTEM_PROMPT
+            return self.build(
+                question,
+                telemetry=telemetry,
+                logs=logs,
+                rag_context=rag_context,
+            )
+        finally:
+            self.system_prompt = original_system

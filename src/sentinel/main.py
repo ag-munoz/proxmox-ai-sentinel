@@ -7,9 +7,10 @@ import logging
 import sqlite3
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -347,6 +348,80 @@ class SentinelMonitor:
             sources=sources,
             duration_ms=elapsed_ms,
         )
+
+    async def ask_stream(self, question: str) -> AsyncIterator[dict[str, Any]]:
+        """Emite eventos estructurados ('meta', 'token', 'done') para respuestas en streaming."""
+        started = time.perf_counter()
+        cleaned_q = question.strip()
+        if not cleaned_q:
+            raise ValueError("La consulta no puede estar vacía.")
+
+        details = await self.collect_all_details()
+        if not details:
+            raise ValueError("No hay contenedores LXC disponibles en Proxmox.")
+
+        by_vmid = {d.current.vmid: d for d in details}
+        resolved_vmid = self.settings.resolve_vmid(cleaned_q)
+        selected = by_vmid.get(resolved_vmid) if resolved_vmid is not None else None
+        if selected is None:
+            lowered = cleaned_q.lower()
+            for d in details:
+                if d.current.name.lower() in lowered:
+                    selected = d
+                    break
+
+        lowered_q = cleaned_q.lower()
+        needs_reasoning = any(kw in lowered_q for kw in _ANALYTICAL_KEYWORDS) or any(
+            d.has_anomalies for d in ([selected] if selected else details)
+        )
+
+        # Ruta rápida determinista: emite respuesta completa en un solo evento
+        if not needs_reasoning:
+            answer_text = self._format_quick_status_answer(details, selected)
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            yield {
+                "type": "meta",
+                "used_llm": False,
+                "target_vmid": selected.current.vmid if selected else None,
+                "target_hostname": selected.current.name if selected else None,
+                "sources": ["proxmox_api"],
+            }
+            yield {"type": "token", "text": answer_text}
+            yield {"type": "done", "duration_ms": elapsed_ms}
+            return
+
+        # Ruta analítica con LLM efímero en streaming
+        sources = ["proxmox_api"]
+        logs_context: str | None = None
+        target_for_logs = selected or next((d for d in details if d.has_anomalies), None)
+        if target_for_logs is not None:
+            logs_context = await self._collect_logs_safe(target_for_logs)
+            sources.append(f"journalctl:{target_for_logs.current.vmid}")
+
+        rag_vmid = selected.current.vmid if selected else None
+        rag_context = self._retrieve_rag_context(cleaned_q, vmid=rag_vmid)
+        if rag_context and "Sin fragmentos" not in rag_context:
+            sources.append("rag_iac")
+
+        yield {
+            "type": "meta",
+            "used_llm": True,
+            "target_vmid": selected.current.vmid if selected else None,
+            "target_hostname": selected.current.name if selected else None,
+            "sources": sources,
+        }
+
+        async for chunk in self.llama_runner.stream_question(
+            cleaned_q,
+            telemetry=details,
+            logs=logs_context,
+            rag_context=rag_context,
+            prompt_format=self.settings.llm_prompt_format,
+        ):
+            yield {"type": "token", "text": chunk}
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        yield {"type": "done", "duration_ms": elapsed_ms}
 
     async def diagnose_lxc(
         self,

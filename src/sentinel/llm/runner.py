@@ -4,7 +4,8 @@ import asyncio
 import shutil
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Sequence
+import codecs
+from collections.abc import Awaitable, Callable, Sequence, AsyncIterator
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +21,7 @@ from sentinel.llm.schemas import (
     DiagnosisReport,
 )
 from sentinel.rag.retriever import RetrievalResult
+
 
 
 class LlamaExecutionError(RuntimeError):
@@ -277,3 +279,86 @@ class LlamaRunner:
             rag_context=rag_context,
         )
         return await self.generate_chat(built.prompt_text)
+
+    async def stream_prompt(self, prompt: str) -> AsyncIterator[str]:
+        """Lanza llama-cli sin gramática JSON y emite fragmentos UTF-8 según se generan."""
+        prompt_tokens = estimate_tokens(prompt)
+        if prompt_tokens + self.max_tokens > self.context_size:
+            raise LlamaExecutionError(
+                f"Presupuesto de contexto excedido ({prompt_tokens} + {self.max_tokens} > {self.context_size})"
+            )
+
+        self._check_runtime_files()
+        cmd = self.build_command(prompt, grammar_file=None)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        deadline = time.monotonic() + self.timeout
+
+        try:
+            assert proc.stdout is not None
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LlamaExecutionError(
+                        f"Timeout ({self.timeout}s) ejecutando streaming en llama-cli"
+                    )
+
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(64), timeout=remaining)
+                except asyncio.TimeoutError as exc:
+                    raise LlamaExecutionError(
+                        f"Timeout ({self.timeout}s) ejecutando streaming en llama-cli"
+                    ) from exc
+
+                if not chunk:
+                    break
+
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    yield text
+
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                yield tail
+
+            await proc.wait()
+            if proc.returncode not in (0, None):
+                stderr_b = await proc.stderr.read() if proc.stderr else b""
+                err_tail = stderr_b.decode("utf-8", errors="replace").strip()[-300:]
+                raise LlamaExecutionError(
+                    f"llama-cli finalizó con código {proc.returncode}: {err_tail}"
+                )
+        finally:
+            # Garantiza liberar los 2 GB de RAM incluso si el cliente cierra la conexión web
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+    async def stream_question(
+        self,
+        question: str,
+        *,
+        telemetry: LXCDetail | Sequence[LXCDetail] | str | None = None,
+        logs: LXCLogReport | Sequence[LXCLogReport] | str | None = None,
+        rag_context: RetrievalResult | str | None = None,
+        prompt_builder: PromptBuilder | None = None,
+        prompt_format: PromptFormat = "chatml",
+    ) -> AsyncIterator[str]:
+        """Construye el prompt de chat y emite la respuesta token a token."""
+        builder = prompt_builder or PromptBuilder(
+            prompt_format=prompt_format,
+            max_prompt_tokens=max(300, self.context_size - self.max_tokens - 64),
+        )
+        built = builder.build_chat_stream(
+            question,
+            telemetry=telemetry,
+            logs=logs,
+            rag_context=rag_context,
+        )
+        async for token_chunk in self.stream_prompt(built.prompt_text):
+            yield token_chunk
